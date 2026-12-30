@@ -1,7 +1,7 @@
-export const normalize = value => String(value).trim().toLowerCase();
+export const normalize = (value) => String(value).trim().toLowerCase();
 export const today = () => new Date().toISOString().slice(0, 10);
-const ingredientKey = item => `${normalize(item.name)}|${normalize(item.unit)}`;
-const rounded = value => Math.round(value * 1000) / 1000;
+const ingredientKey = (item) => `${normalize(item.name)}|${normalize(item.unit)}`;
+const rounded = (value) => Math.round(value * 1000) / 1000;
 
 export function missingIngredients(recipes, pantry, date = today(), shopping = []) {
   const stock = new Map();
@@ -37,32 +37,59 @@ export function missingIngredients(recipes, pantry, date = today(), shopping = [
     if (total && !item.checked) total.quantity -= Number(item.quantity);
   }
   return [...totals.values()]
-    .map(item => ({ ...item, quantity: rounded(item.quantity) }))
-    .filter(item => item.quantity > 0);
+    .map((item) => ({ ...item, quantity: rounded(item.quantity) }))
+    .filter((item) => item.quantity > 0);
 }
 
 export function plannedRecipes(meals, recipes, start, end) {
-  return meals.filter(meal => meal.date >= start && meal.date <= end).flatMap(meal => {
-    const recipe = recipes.find(r => r.id === meal.recipeId);
-    if (!recipe) return [];
-    const scale = (meal.servings ?? recipe.servings) / recipe.servings;
-    return [{ date: meal.date, ingredients: recipe.ingredients.map(item => ({
-      ...item, quantity: item.quantity * scale
-    })) }];
-  });
+  return meals
+    .filter((meal) => meal.date >= start && meal.date <= end)
+    .flatMap((meal) => {
+      const recipe = recipes.find((r) => r.id === meal.recipeId);
+      if (!recipe) return [];
+      const scale = (meal.servings ?? recipe.servings) / recipe.servings;
+      return [
+        {
+          date: meal.date,
+          ingredients: recipe.ingredients.map((item) => ({
+            ...item,
+            quantity: item.quantity * scale,
+          })),
+        },
+      ];
+    });
 }
 
 export function validIngredient(x) {
-  return x && typeof x.name === 'string' && x.name.trim().length > 0 && x.name.length <= 120 &&
-    typeof x.unit === 'string' && x.unit.trim().length > 0 && x.unit.length <= 30 &&
-    typeof x.quantity === 'number' && Number.isFinite(x.quantity) && x.quantity > 0 && x.quantity <= 100000;
+  return (
+    x &&
+    typeof x.name === 'string' &&
+    x.name.trim().length > 0 &&
+    x.name.length <= 120 &&
+    typeof x.unit === 'string' &&
+    x.unit.trim().length > 0 &&
+    x.unit.length <= 30 &&
+    typeof x.quantity === 'number' &&
+    Number.isFinite(x.quantity) &&
+    x.quantity > 0 &&
+    x.quantity <= 100000
+  );
 }
-export const validServings = value => Number.isInteger(value) && value >= 1 && value <= 30;
+export const validServings = (value) => Number.isInteger(value) && value >= 1 && value <= 30;
 export function validRecipe(x) {
-  return x && typeof x.name === 'string' && x.name.trim() && x.name.length <= 120 &&
-    Array.isArray(x.ingredients) && x.ingredients.length > 0 && x.ingredients.length <= 100 &&
-    x.ingredients.every(validIngredient) && Array.isArray(x.instructions) &&
-    x.instructions.length > 0 && x.instructions.length <= 50 &&
-    x.instructions.every(s => typeof s === 'string' && s.trim() && s.length <= 2000) &&
-    validServings(x.servings);
+  return (
+    x &&
+    typeof x.name === 'string' &&
+    x.name.trim() &&
+    x.name.length <= 120 &&
+    Array.isArray(x.ingredients) &&
+    x.ingredients.length > 0 &&
+    x.ingredients.length <= 100 &&
+    x.ingredients.every(validIngredient) &&
+    Array.isArray(x.instructions) &&
+    x.instructions.length > 0 &&
+    x.instructions.length <= 50 &&
+    x.instructions.every((s) => typeof s === 'string' && s.trim() && s.length <= 2000) &&
+    validServings(x.servings)
+  );
 }
