@@ -33,14 +33,14 @@ Savorly connects these activities in one workflow. AI helps with recipe discover
 | Module | Functionality |
 | --- | --- |
 | Authentication | Account registration, login and logout using JWTs |
-| Dashboard | Account-specific counts and expiry reminders |
+| Dashboard | Account-specific counts, upcoming expiries and separately marked expired ingredients |
 | Pantry | Add, edit and remove ingredients with quantities, units and optional expiry dates |
 | Recipe generator | Generate recipes with Gemini using ingredients, cuisine, servings and dietary preferences |
 | Recipe collection | Save AI-generated or manual recipes, search, favorite and delete recipes |
 | Ingredient matching | Display the percentage of recipe ingredient entries whose names match non-expired pantry stock |
 | Cooking mode | Step-by-step instructions, serving-size scaling and print styling |
-| Meal planner | Assign saved recipes to breakfast, lunch or dinner on selected dates |
-| Shopping list | Manage grocery items, check off purchases and preview missing ingredients from a meal plan |
+| Meal planner | Assign saved recipes to breakfast, lunch or dinner, set servings and edit planned meals |
+| Shopping list | Manage groceries, check off purchases and add only missing amounts from a meal plan |
 | Settings | Update name, dietary preferences, allergies and default servings |
 
 ## Technology stack
@@ -143,9 +143,9 @@ The shopping workflow connects saved recipes, meal planning and pantry inventory
 ```mermaid
 flowchart TD
     A[Select meal plan date range] --> B[Load planned recipes]
-    B --> C[Aggregate quantities by ingredient name and unit]
-    C --> D[Subtract matching non-expired pantry stock]
-    D --> E[Keep positive missing quantities]
+    B --> C[Scale quantities to planned servings]
+    C --> D[Allocate usable pantry stock by meal date]
+    D --> E[Subtract unchecked shopping items and round shortages]
     E --> F[Preview shopping suggestions]
     F --> G[User confirms and adds items]
 ```
@@ -158,7 +158,7 @@ For example, suppose two planned meals require 300 g and 200 g of rice, and the 
 | Tomatoes | 400 g | 500 g | 0 g |
 | Oil | 30 ml | 0 ml | 30 ml |
 
-The resulting suggestions are 350 g of rice and 30 ml of oil. The algorithm uses a JavaScript `Map` keyed by normalized ingredient name and unit. It skips stock expired before the calculation date and removes non-positive shortages. It does not convert units or subtract existing shopping entries.
+The resulting suggestions are 350 g of rice and 30 ml of oil. The algorithm uses a JavaScript `Map` keyed by trimmed, case-insensitive ingredient names and units. Meals are processed in date order; the earliest-expiring usable pantry stock is allocated first and cannot be reused for another meal. Stock expired before the meal date (or today, if later) is ignored. Unchecked shopping entries reduce the remaining shortage, and quantities are rounded to three decimal places before zeros are removed. On confirmation, the server recalculates inside a database transaction and merges with matching unchecked items where possible. Repeated confirmation does not add the same shortage again.
 
 ### 4. Serving-size scaling
 
@@ -168,7 +168,7 @@ The recipe view recalculates displayed quantities using:
 new quantity = original quantity × desired servings / original servings
 ```
 
-For example, a four-serving recipe requiring 200 g of rice displays 300 g for six servings. This is a display calculation; meal planning uses the stored recipe quantities.
+For example, a four-serving recipe requiring 200 g of rice displays 300 g for six servings. Changing the serving control in the recipe view is a display calculation only. Each planned meal has its own stored serving count; shopping quantities use that count, and old meal records without it use the recipe default.
 
 ## Database design
 
@@ -197,7 +197,7 @@ The `savorly_items` table supports four record types:
 | --- | --- |
 | `pantry` | name, quantity, unit, expiry |
 | `recipes` | name, servings, ingredients, instructions, favorite |
-| `meals` | date, meal, recipeId |
+| `meals` | date, meal, recipeId, servings |
 | `shopping` | name, quantity, unit, checked |
 
 The foreign key links items to accounts and cascades item deletion when an account is deleted at the database level. An index on `(user_id, kind)` supports account-specific collection queries. Meal-to-recipe references are checked in application code, not by a database foreign key. The migration creates the new tables without importing the original prototype's data.
@@ -270,7 +270,8 @@ DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/savorly
 JWT_SECRET=YOUR_GENERATED_SECRET
 FRONTEND_URL=http://localhost:5173
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
+TRUST_PROXY_HOPS=0
 ```
 
 | Variable | Purpose |
@@ -280,7 +281,8 @@ GEMINI_MODEL=gemini-2.5-flash
 | `JWT_SECRET` | Signing secret of at least 32 characters (required) |
 | `FRONTEND_URL` | Allowed frontend origin |
 | `GEMINI_API_KEY` | Server-side AI provider credential (optional) |
-| `GEMINI_MODEL` | Configurable Gemini model identifier |
+| `GEMINI_MODEL` | Configurable Gemini model identifier (default: `gemini-3.5-flash-lite`) |
+| `TRUST_PROXY_HOPS` | Exact number of trusted reverse-proxy hops; leave at 0 for direct connections. Do not set this blindly. |
 
 Initialize the schema and start the server:
 
@@ -322,6 +324,7 @@ Base URL: `http://localhost:5000/api`
 | DELETE | `/:kind/:id` | Delete owned record | Yes |
 | POST | `/generate` | Generate a validated recipe | Yes |
 | POST | `/shopping/from-plan` | Preview missing ingredients | Yes |
+| POST | `/shopping/from-plan/add` | Recalculate and add missing quantities atomically | Yes |
 
 Valid `kind` values: `pantry`, `recipes`, `meals`, `shopping`.
 
@@ -347,14 +350,14 @@ Example shopping preview request (`POST /api/shopping/from-plan`):
 }
 ```
 
-The preview returns an array of missing ingredient objects. Adding them to the shopping list is a separate operation.
+The preview returns an array of missing ingredient objects. Send the same date range to `POST /api/shopping/from-plan/add` to confirm. The endpoint recalculates missing amounts and returns `{ "added": number }`, the count of ingredient/unit shortages added or increased. Checked groceries are not considered pantry stock; add purchased ingredients to the pantry separately.
 
 ## Security
 
 - Passwords are hashed with bcrypt; plaintext passwords are not stored.
 - Signed JWTs expire after one day, and protected routes verify the signature.
 - Database queries use parameters and scope kitchen records by authenticated user ID.
-- Registration, login and AI generation have basic in-memory request rate limiting.
+- Registration is limited by IP, failed logins are limited by IP (successful logins do not consume the failure allowance), and generation is limited by authenticated user. Each has its own 15-per-minute bucket. Set the exact proxy hop count only for a trusted deployment topology.
 - Request validation, a JSON body-size limit and configured CORS origin provide additional safeguards.
 - The Gemini key is kept in backend environment variables.
 
@@ -369,12 +372,24 @@ cd backend
 npm test
 ```
 
-The tests cover ingredient aggregation, pantry subtraction, expired stock and recipe validation. Check the frontend production build separately:
+The nine unit tests cover aggregation, pantry subtraction, floating-point rounding, expiry per meal, earliest-expiry allocation, existing shopping entries, serving scaling and recipe validation. Check the frontend separately:
 
 ```bash
 cd frontend
+npm run lint
 npm run build
 ```
+
+### API smoke test
+
+Create and migrate a disposable PostgreSQL database, point the backend environment at it, and start the server. In a separate terminal run:
+
+```bash
+cd backend
+node scripts/smoke.mjs
+```
+
+The script creates test accounts and records, checks authorization, successful logins, CRUD, settings, favorites, date-aware shopping, servings, concurrent shopping confirmation and recipe deletion. Never run this against a production database. For mock AI testing, start the API with `node --import ./scripts/mock-gemini.mjs server.js` and a dummy nonempty `GEMINI_API_KEY`; set `TEST_MOCK_GEMINI=1` before running the smoke script. The mock is for tests only, not normal app startup.
 
 ### Manual integration checklist
 
@@ -388,13 +403,13 @@ npm run build
 - Use a second account to check record isolation.
 - Test the interface at mobile and desktop widths.
 
-The included unit tests are not a substitute for live database, AI and browser integration testing. Those checks and the frontend production build have not been verified in the original delivery environment.
+The updated project was checked with a temporary real PostgreSQL database and a deterministic Gemini mock. A real Gemini API key is still needed to verify live provider access and output quality. See TESTING.md for the run results.
 
 ## Current limitations
 
 - Ingredient matching is based on exact normalized names; the recipe match percentage does not verify quantities or units.
-- Shopping calculations require matching units, use stock valid at the start of the range (or today if later), and can produce duplicate shopping entries on repeated confirmation.
-- Serving changes in the recipe view do not modify stored meal quantities.
+- Shopping calculations require matching units (no conversion or synonym matching). Stock expiry is interpreted as usable through the expiry date. Purchases are not automatically moved into the pantry.
+- Serving changes in the recipe view do not modify the saved recipe. Set servings in the meal planner to change shopping requirements.
 - No email verification, password recovery, cooking history, nutrition estimates or substitution engine.
 - AI recipes are not guaranteed accurate or safe for allergies; users must verify them independently.
 - The compact JSONB schema trades database-level constraints for flexibility. Existing prototype data is not migrated.
@@ -408,9 +423,9 @@ The following are proposed enhancements, not implemented features.
 | --- | --- | --- |
 | High | Unit conversion and ingredient aliases | Normalize compatible units such as kg and g, and common ingredient synonyms |
 | High | Quantity-aware recipe ranking | Recommend recipes based on actual stock coverage, not name matches alone |
-| High | Smarter shopping reconciliation | Merge duplicates, account for existing list entries and evaluate expiry against individual meal dates |
+| High | Purchase-to-pantry workflow | Transfer checked shopping items into the pantry, with expiry dates |
 | High | Transactional cooking workflow | Deduct used pantry stock and record cooking history atomically |
-| High | Integration tests and CI | Test REST routes, account isolation and browser workflows using a test database |
+| High | CI | Automate the included tests and run browser workflows against a disposable database |
 | Medium | Normalized relational schema | Add dedicated recipe, ingredient and meal tables with stronger foreign keys and migrations |
 | Medium | Secure account recovery | Add email verification, password reset and improved session handling |
 | Medium | Deployment and observability | Containerize services, configure HTTPS, add structured logs and distributed rate limiting |
